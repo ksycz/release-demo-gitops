@@ -1,0 +1,31 @@
+# Smoke test: a Job that Argo CD runs after every sync, once all resources are Healthy.
+# If it fails, Argo CD marks the sync as failed, and the Kargo promotion that asked for the sync fails too.
+# It doesn't undo the deploy: to go back, promote an older Freight (see README, "Roll back").
+apiVersion: batch/v1                            # Jobs belong to the "batch" API group
+kind: Job                                       # runs a Pod once, until it finishes
+metadata:
+  name: release-demo-smoke-test                 # read its output with: kubectl logs job/release-demo-smoke-test
+  annotations:
+    argocd.argoproj.io/hook: PostSync           # run after the sync, not as part of the app
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation   # keep the finished Job (and its logs) until the next sync
+spec:
+  backoffLimit: 0                               # don't start a second Pod: the script has its own retries
+  activeDeadlineSeconds: 120                    # give up after 2 minutes, so a stuck test can't hold the sync open
+  template:
+    metadata:
+      labels:
+        app: release-demo-smoke-test            # NOT "release-demo": the Service would send users' traffic to this Pod
+    spec:
+      restartPolicy: Never                      # a failed test stays failed
+      containers:
+        - name: smoke-test
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"   # the app's own image: it already has Node.js
+          env:
+            - name: BASE_URL
+              value: http://release-demo        # the Service in the same namespace, so the test takes the same way as real traffic
+            - name: EXPECTED_VERSION
+              value: "{{ .Values.image.tag }}"  # the version Git asks for
+          command: ["node", "--input-type=module", "--eval"]
+          args:                                 # the script itself, copied in from chart/files/
+            - |
+{{ .Files.Get "files/smoke-test.mjs" | indent 14 }}

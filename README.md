@@ -24,7 +24,7 @@ git tag v0.2.0 ──▶ CI builds image
 ## Repository layout
 
 ```
-chart/                    Helm chart for the app (Deployment with readiness probe, Service)
+chart/                    Helm chart for the app (Deployment with readiness probe, Service, smoke test after each deploy)
 env/<dev|staging|prod>/   values per environment: replica count and image tag (Kargo edits the tag)
 argocd/                   one Argo CD Application per environment
 bootstrap/root.yaml       root Application ("app of apps"): creates everything in argocd/
@@ -196,12 +196,25 @@ kargo get freight --project release-demo --warehouse release-demo
 kargo promote --project release-demo --freight <name> --stage staging
 ```
 
-**Roll back:** promote an older Freight to the Stage, the same way. Don't use `helm rollback` or Argo CD's Rollback button: Git would still hold the new version, and Argo CD would restore it.
+**Roll back:** promote an older Freight to the Stage, the same way. Argo CD's own rollback isn't an option here: it [can't be performed while automated sync is enabled](https://argo-cd.readthedocs.io/en/stable/user-guide/auto_sync/), and all three environments have it on. `helm rollback` doesn't work either: Argo CD uses Helm [only to render the chart](https://argo-cd.readthedocs.io/en/stable/user-guide/helm/), so there is no Helm release to roll back.
+
+**Check the smoke test:** after every sync, Argo CD runs a Job that calls `/health` through the Service and compares the version with the tag in Git. Read its last result with:
+
+```bash
+kubectl logs job/release-demo-smoke-test -n release-demo-dev
+```
+
+If it fails, the sync is marked as failed, and so is the Kargo promotion that started it. The new version is **still running**: fix it, or roll back as above. To run the same check by hand, with a port-forward to dev open:
+
+```bash
+BASE_URL=http://localhost:8080 EXPECTED_VERSION=0.2.1 node chart/files/smoke-test.mjs
+```
 
 ## Design decisions
 
 - **Helm chart + one values file per environment.** The templates exist once; environments only differ in `env/<stage>/values.yaml`.
 - **One name per environment everywhere:** folder `env/prod`, namespace `release-demo-prod`, Application `release-demo-prod`, Kargo Stage `prod`. The Kargo Stages build paths from the Stage name (`${{ ctx.stage }}`).
+- **Smoke test as an Argo CD PostSync hook.** Healthy only says that Kubernetes rolled the Pods out. The hook also checks that the app answers and runs the version Git asks for. It uses the app's own image, so there is no extra image to maintain. It doesn't run when only the hook itself changes, because Argo CD leaves hooks out of the sync status: a change to the test takes effect at the next deploy.
 - **App of apps.** `bootstrap/root.yaml` is the only thing applied by hand; all other Applications come from Git.
 - **Fixed image tags only.** Environments run versions like `0.2.0`, never `main` or `0.2`, so what passed staging is exactly what reaches prod.
 - **All environments on one branch (`main`).** Simple, but Kargo's `argocd-update` step doesn't pin `desiredRevision`: with a pin, each promotion commit makes the other Stages look out of date. Kargo therefore trusts Argo CD's Synced/Healthy status instead of an exact commit, and chart changes reach every environment at once. A branch per environment would isolate them; planned as a later improvement.
